@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hand Tracking - Flying Love &amp; High-FPS-Async</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: Arial, Helvetica, sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        overflow: hidden;
+        background: #050505;
+      }
+
+      .stage {
+        position: relative;
+        width: 100vw;
+        height: 100vh;
+        background: #050505;
+      }
+
+      #video,
+      #canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+
+      #video {
+        opacity: 0;
+      }
+
+      #canvas {
+        z-index: 1;
+      }
+
+      .status {
+        position: absolute;
+        right: 14px;
+        bottom: 14px;
+        z-index: 2;
+        min-width: 210px;
+        padding: 10px 12px;
+        border: 1px solid rgba(0, 255, 255, 0.45);
+        border-radius: 8px;
+        background: rgba(0, 0, 0, 0.72);
+        color: #fff;
+        font-size: 13px;
+        line-height: 1.7;
+        backdrop-filter: blur(5px);
+      }
+
+      .status strong {
+        color: #00ffff;
+      }
+
+      #start {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        z-index: 3;
+        transform: translate(-50%, -50%);
+        border: 0;
+        border-radius: 8px;
+        padding: 14px 22px;
+        background: #00bfc7;
+        color: #001314;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      #start.hidden {
+        display: none;
+      }
+
+      #error {
+        position: absolute;
+        left: 50%;
+        top: calc(50% + 56px);
+        z-index: 3;
+        transform: translateX(-50%);
+        max-width: calc(100% - 40px);
+        color: #ff7777;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="stage">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+      <button id="start" type="button">Aktifkan Kamera</button>
+      <div id="error"></div>
+      <div class="status">
+        <div>Jari terdeteksi: <strong id="fingers">0</strong></div>
+        <div>Filter: <strong id="filter">NONE</strong></div>
+      </div>
+    </main>
+
+    <script type="module">
+      import {
+        HandLandmarker,
+        FilesetResolver,
+      } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
+
+      const video = document.querySelector("#video");
+      const canvas = document.querySelector("#canvas");
+      const ctx = canvas.getContext("2d");
+      const startButton = document.querySelector("#start");
+      const fingersLabel = document.querySelector("#fingers");
+      const filterLabel = document.querySelector("#filter");
+      const errorLabel = document.querySelector("#error");
+
+      let handLandmarker;
+      let lastVideoTime = -1;
+      let currentFilter = "NONE";
+      let filterText = "";
+      let lastSwitch = 0;
+      let fingerTotal = 0;
+      let hearts = [];
+      let rains = Array.from({ length: 400 }, () => ({
+        x: Math.random() * 1280,
+        y: Math.random() * 1440 - 720,
+        speed: 15 + Math.random() * 15,
+      }));
+      let lightningBolts = [];
+      let flash = 0;
+      let lastThunder = 0;
+
+      const connections = [
+        [0, 1], [1, 2], [2, 3], [3, 4],
+        [0, 5], [5, 6], [6, 7], [7, 8],
+        [5, 9], [9, 10], [10, 11], [11, 12],
+        [9, 13], [13, 14], [14, 15], [15, 16],
+        [13, 17], [17, 18], [18, 19], [19, 20],
+        [0, 17],
+      ];
+
+      function fitCanvas() {
+        const width = window.innerWidth;
+        const height = window.innerHeight;
+        const scale = Math.min(width / 1280, height / 720);
+        const renderWidth = 1280 * scale;
+        const renderHeight = 720 * scale;
+        const left = (width - renderWidth) / 2;
+        const top = (height - renderHeight) / 2;
+
+        canvas.width = width * devicePixelRatio;
+        canvas.height = height * devicePixelRatio;
+        ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+        canvas.dataset.left = String(left);
+        canvas.dataset.top = String(top);
+        canvas.dataset.scale = String(scale);
+      }
+
+      fitCanvas();
+      window.addEventListener("resize", fitCanvas);
+
+      async function createDetector() {
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm"
+        );
+        try {
+          handLandmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: "./hand_landmarker.task",
+              delegate: "GPU",
+            },
+            runningMode: "VIDEO",
+            numHands: 2,
+            minHandDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.6,
+            minHandPresenceConfidence: 0.7,
+          });
+        } catch (_) {
+          handLandmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: "./hand_landmarker.task",
+              delegate: "CPU",
+            },
+            runningMode: "VIDEO",
+            numHands: 2,
+            minHandDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.6,
+            minHandPresenceConfidence: 0.7,
+          });
+        }
+      }
+
+      function countFingers(landmarks) {
+        let count = 0;
+        if (landmarks[4].x < landmarks[3].x) count += 1;
+        for (const [tip, pip] of [[8, 6], [12, 10], [16, 14], [20, 18]]) {
+          if (landmarks[tip].y < landmarks[pip].y) count += 1;
+        }
+        return count;
+      }
+
+      function fingerExtended(landmarks, tip, pip) {
+        return landmarks[tip].y < landmarks[pip].y - 0.025;
+      }
+
+      function detectThumbDown(landmarks) {
+        return (
+          landmarks[4].y > landmarks[2].y + 0.08 &&
+          landmarks[4].y > landmarks[0].y &&
+          !fingerExtended(landmarks, 8, 6) &&
+          !fingerExtended(landmarks, 12, 10) &&
+          !fingerExtended(landmarks, 16, 14) &&
+          !fingerExtended(landmarks, 20, 18)
+        );
+      }
+
+      function detectLaserClub(landmarks) {
+        return (
+          fingerExtended(landmarks, 8, 6) &&
+          fingerExtended(landmarks, 12, 10) &&
+          !fingerExtended(landmarks, 16, 14) &&
+          !fingerExtended(landmarks, 20, 18)
+        );
+      }
+
+      function detectHeartGesture(allLandmarks) {
+        if (allLandmarks.length >= 2) {
+          let closestThumb = Infinity;
+          let closestIndex = Infinity;
+          for (let i = 0; i < allLandmarks.length; i += 1) {
+            for (let j = i + 1; j < allLandmarks.length; j += 1) {
+              const thumbDistance = Math.hypot(
+                allLandmarks[i][4].x - allLandmarks[j][4].x,
+                allLandmarks[i][4].y - allLandmarks[j][4].y
+              );
+              const indexDistance = Math.hypot(
+                allLandmarks[i][8].x - allLandmarks[j][8].x,
+                allLandmarks[i][8].y - allLandmarks[j][8].y
+              );
+              closestThumb = Math.min(closestThumb, thumbDistance);
+              closestIndex = Math.min(closestIndex, indexDistance);
+            }
+          }
+          if (closestThumb < 0.18 && closestIndex < 0.18) return true;
+        }
+
+        for (const landmarks of allLandmarks) {
+          const thumbIndexDistance = Math.hypot(
+            landmarks[4].x - landmarks[8].x,
+            landmarks[4].y - landmarks[8].y
+          );
+          if (
+            thumbIndexDistance < 0.08 &&
+            fingerExtended(landmarks, 12, 10) &&
+            fingerExtended(landmarks, 16, 14) &&
+            fingerExtended(landmarks, 20, 18)
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function point(landmark, w, h, left, top, scale) {
+        return {
+          x: left + landmark.x * w * scale,
+          y: top + landmark.y * h * scale,
+        };
+      }
+
+      function drawHeart(x, y, size, color) {
+        ctx.beginPath();
+        ctx.arc(x - size / 2, y - size / 4, size / 2, 0, Math.PI * 2);
+        ctx.arc(x + size / 2, y - size / 4, size / 2, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(x - size, y - size / 4);
+        ctx.lineTo(x + size, y - size / 4);
+        ctx.lineTo(x, y + size);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      function makeLightning(startX) {
+        const points = [{ x: startX, y: 0 }];
+        let x = startX;
+        let y = 0;
+        while (y < 500) {
+          y += 30 + Math.random() * 50;
+          x += Math.random() * 120 - 60;
+          points.push({ x, y });
+        }
+        return points;
+      }
+
+      function drawHUD(w, h) {
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, w, 75);
+        ctx.fillStyle = "#fff";
+        ctx.font = "bold 21px Arial";
+        ctx.fillText("Hand Tracking - Flying Love & High-FPS-Async", 10, 30);
+        if (filterText) {
+          ctx.fillStyle = "#00ffff";
+          ctx.font = "bold 23px Arial";
+          ctx.fillText(filterText, 10, 60);
+        }
+        ctx.fillStyle = "#00ff00";
+        ctx.font = "bold 18px Arial";
+        ctx.fillText(`Jari: ${fingerTotal}`, 10, h - 15);
+      }
+
+      function render() {
+        if (video.readyState >= 2 && handLandmarker) {
+          if (lastVideoTime !== video.currentTime) {
+            lastVideoTime = video.currentTime;
+            const result = handLandmarker.detectForVideo(video, performance.now());
+            processFrame(result);
+          }
+        }
+        requestAnimationFrame(render);
+      }
+
+      function processFrame(result) {
+        const left = Number(canvas.dataset.left);
+        const top = Number(canvas.dataset.top);
+        const scale = Number(canvas.dataset.scale);
+        const w = 1280;
+        const h = 720;
+
+        ctx.save();
+        ctx.clearRect(0, 0, canvas.width / devicePixelRatio, canvas.height / devicePixelRatio);
+        ctx.drawImage(video, left, top, w * scale, h * scale);
+
+        fingerTotal = 0;
+        const centers = [];
+        const fingertips = [];
+        let thumbDown = false;
+        let laserClub = false;
+
+        for (const landmarks of result.landmarks) {
+          for (const [a, b] of connections) {
+            const p1 = point(landmarks[a], w, h, left, top, scale);
+            const p2 = point(landmarks[b], w, h, left, top, scale);
+            ctx.strokeStyle = "#b4ff00";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(p1.x, p1.y);
+            ctx.lineTo(p2.x, p2.y);
+            ctx.stroke();
+          }
+
+          for (const landmark of landmarks) {
+            const p = point(landmark, w, h, left, top, scale);
+            ctx.fillStyle = "#00ff00";
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          fingerTotal += countFingers(landmarks);
+          thumbDown ||= detectThumbDown(landmarks);
+          laserClub ||= detectLaserClub(landmarks);
+          const center = point(landmarks[9], w, h, left, top, scale);
+          centers.push(center);
+          for (const index of [8, 12, 16, 20, 4]) {
+            fingertips.push(point(landmarks[index], w, h, left, top, scale));
+          }
+        }
+
+        const now = Date.now() / 1000;
+        if (now - lastSwitch > 0.8) {
+          if (detectHeartGesture(result.landmarks)) {
+            currentFilter = "LOVE";
+            filterText = "FILTER: FLYING LOVE";
+            lastSwitch = now;
+          } else if (thumbDown) {
+            currentFilter = "STORM";
+            filterText = "FILTER: EXTREME THUNDERSTORM";
+            lastSwitch = now;
+          } else if (laserClub) {
+            currentFilter = "CYBER";
+            filterText = "FILTER: CYBERPUNK LASER CLUB";
+            lastSwitch = now;
+          }
+        }
+
+        if (currentFilter === "STORM") {
+          ctx.fillStyle = "rgba(90, 50, 10, 0.45)";
+          ctx.fillRect(left, top, w * scale, h * scale);
+          for (const rain of rains) {
+            rain.x -= 4;
+            rain.y += rain.speed;
+            if (rain.y > h) {
+              rain.y = -Math.random() * 100;
+              rain.x = Math.random() * w;
+            }
+            if (rain.x < 0) rain.x = w;
+            const p1 = { x: left + rain.x * scale, y: top + rain.y * scale };
+            ctx.strokeStyle = "rgba(200,220,255,0.9)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(p1.x, p1.y);
+            ctx.lineTo(p1.x - 6 * scale, p1.y + 18 * scale);
+            ctx.stroke();
+          }
+          if (now - lastThunder > 2 + Math.random() * 2) {
+            lastThunder = now;
+            flash = 120;
+            lightningBolts.push(makeLightning(Math.random() * w));
+          }
+          ctx.strokeStyle = "#fff";
+          ctx.lineWidth = 3;
+          for (const bolt of lightningBolts) {
+            ctx.beginPath();
+            bolt.forEach((p, index) => {
+              const x = left + p.x * scale;
+              const y = top + p.y * scale;
+              if (index === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+          }
+          if (lightningBolts.length > 3) lightningBolts.shift();
+          if (flash > 0) {
+            ctx.fillStyle = `rgba(255,255,255,${flash / 255 * 0.6})`;
+            ctx.fillRect(left, top, w * scale, h * scale);
+            flash -= 15;
+          }
+        } else if (currentFilter === "LOVE") {
+          ctx.fillStyle = "rgba(180,80,200,0.25)";
+          ctx.fillRect(left, top, w * scale, h * scale);
+          for (const finger of fingertips) {
+            if (Math.random() < 0.6) {
+              hearts.push({
+                x: finger.x,
+                y: finger.y,
+                size: 15 + Math.random() * 20,
+                vy: -1 - Math.random() * 3,
+                vx: -2 + Math.random() * 4,
+                life: 255,
+              });
+            }
+          }
+          hearts = hearts.map((heart) => ({
+            ...heart,
+            x: heart.x + heart.vx,
+            y: heart.y + heart.vy,
+            life: heart.life - 2,
+          })).filter((heart) => heart.life > 0 && heart.y > top - 50).slice(-150);
+          for (const heart of hearts) {
+            drawHeart(heart.x, heart.y, heart.size * scale, "rgba(255,0,200,0.9)");
+          }
+          for (const center of centers) {
+            drawHeart(center.x, center.y - 90 * scale, 45 * scale, "#ff0000");
+          }
+        } else if (currentFilter === "CYBER") {
+          ctx.filter = "hue-rotate(150deg) saturate(4) contrast(1.35)";
+          ctx.drawImage(video, left, top, w * scale, h * scale);
+          ctx.filter = "none";
+
+          ctx.fillStyle = "rgba(0, 12, 35, 0.24)";
+          ctx.fillRect(left, top, w * scale, h * scale);
+
+          ctx.globalCompositeOperation = "screen";
+          for (let i = 0; i < 5; i += 1) {
+            const pulse = 1 + Math.sin(performance.now() / 90 + i) * 0.18;
+            ctx.strokeStyle = i % 2 ? "rgba(255,0,255,0.9)" : "rgba(0,255,255,0.9)";
+            ctx.lineWidth = (3 + i) * scale;
+            ctx.beginPath();
+            ctx.arc(
+              left + w * scale / 2,
+              top + h * scale / 2,
+              (85 + i * 35) * scale * pulse,
+              0,
+              Math.PI * 2
+            );
+            ctx.stroke();
+          }
+
+          for (const center of centers) {
+            for (let i = 0; i < 24; i += 1) {
+              const endX = left + Math.random() * w * scale;
+              const endY = top + Math.random() * h * scale;
+              ctx.strokeStyle = i % 3 === 0
+                ? "rgba(255,20,255,0.95)"
+                : i % 3 === 1
+                  ? "rgba(0,255,255,0.95)"
+                  : "rgba(120,255,0,0.9)";
+              ctx.lineWidth = (1 + Math.random() * 4) * scale;
+              ctx.beginPath();
+              ctx.moveTo(center.x, center.y);
+              ctx.lineTo(endX, endY);
+              ctx.stroke();
+            }
+
+            ctx.strokeStyle = "rgba(255,255,255,0.8)";
+            ctx.lineWidth = 2 * scale;
+            ctx.beginPath();
+            ctx.arc(center.x, center.y, 48 * scale, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          for (let i = 0; i < 48; i += 1) {
+            const bh = (Math.sin(performance.now() / 55 + i * 1.8) * 0.5 + 0.5) * 180 + 35;
+            ctx.fillStyle = i % 3 === 0
+              ? "rgba(255,0,255,0.95)"
+              : i % 3 === 1
+                ? "rgba(0,255,255,0.95)"
+                : "rgba(80,255,20,0.9)";
+            ctx.fillRect(
+              left + i * 26.67 * scale,
+              top + h * scale - bh * scale,
+              18 * scale,
+              bh * scale
+            );
+          }
+
+          ctx.globalCompositeOperation = "source-over";
+          ctx.fillStyle = "rgba(0,255,255,0.16)";
+          for (let y = top; y < top + h * scale; y += 6 * scale) {
+            ctx.fillRect(left, y, w * scale, scale);
+          }
+        }
+
+        drawHUD(canvas.width / devicePixelRatio, canvas.height / devicePixelRatio);
+        ctx.restore();
+
+        fingersLabel.textContent = String(fingerTotal);
+        filterLabel.textContent = currentFilter;
+      }
+
+      async function startCamera() {
+        try {
+          errorLabel.textContent = "";
+          startButton.disabled = true;
+          startButton.textContent = "Memuat model...";
+          await createDetector();
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: "user",
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+          video.srcObject = stream;
+          await video.play();
+          startButton.classList.add("hidden");
+          render();
+        } catch (error) {
+          startButton.disabled = false;
+          startButton.textContent = "Coba Lagi";
+          errorLabel.textContent = `Gagal membuka kamera: ${error.message}`;
+        }
+      }
+
+      startButton.addEventListener("click", startCamera);
+    </script>
+  </body>
+</html>
